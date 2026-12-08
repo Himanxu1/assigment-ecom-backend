@@ -4,6 +4,7 @@ import helmet from "helmet";
 import morgan from "morgan";
 
 import { env } from "./config/env.js";
+import { docsRoutes } from "./docs.js";
 import { errorHandler, notFoundHandler } from "./middleware/errorHandler.js";
 import { routes } from "./routes.js";
 
@@ -30,6 +31,8 @@ if (env.NODE_ENV !== "test") {
 app.get("/health", (_req, res) => {
   res.json({ status: "ok" });
 });
+
+app.use(docsRoutes);
 
 app.use("/api", routes);
 

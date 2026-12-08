@@ -1,0 +1,565 @@
+openapi: 3.1.0
+info:
+  title: Hyperlocal Marketplace API
+  version: 1.0.0
+  description: |
+    REST API for a hyperlocal grocery marketplace with three portals: vendor,
+    customer and admin.
+
+    **Authentication** — `POST /auth/login` returns a JWT. Send it as
+    `Authorization: Bearer <token>`. The user is re-read from the database on
+    every request, so an admin disabling a vendor takes effect immediately
+    rather than when the token expires; the `role` claim inside the token is
+    never trusted.
+
+    **Money** — all prices are integers in the smallest currency unit (paise).
+    `5500` means ₹55.00. Never floats.
+
+    **Ownership** — a resource that exists but belongs to someone else answers
+    `404`, not `403`, so the API does not confirm that an id exists.
+servers:
+  - url: https://assigmentecombackend-6j0jblkb.b4a.run/api
+    description: Production
+  - url: http://localhost:4000/api
+    description: Local
+
+tags:
+  - name: Auth
+  - name: Customer — discovery
+  - name: Customer — cart
+  - name: Customer — orders
+  - name: Vendor
+  - name: Admin
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        message: { type: string, example: You do not have access to this resource }
+    ValidationError:
+      type: object
+      properties:
+        message: { type: string, example: Validation failed }
+        errors:
+          type: object
+          additionalProperties: { type: array, items: { type: string } }
+          example: { email: ["Invalid email address"] }
+
+    User:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        email: { type: string, format: email }
+        role: { type: string, enum: [CUSTOMER, VENDOR, ADMIN] }
+        status: { type: string, enum: [PENDING, APPROVED, REJECTED, DISABLED] }
+    AuthResponse:
+      type: object
+      properties:
+        token: { type: string }
+        user: { $ref: '#/components/schemas/User' }
+
+    Shop:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        vendorId: { type: string, format: uuid }
+        name: { type: string, example: Ravi Kirana Store }
+        address: { type: string, example: '14 MG Road, Bengaluru' }
+        latitude: { type: number, format: double, example: 12.9716 }
+        longitude: { type: number, format: double, example: 77.5946 }
+        isOpen: { type: boolean }
+    NearbyShop:
+      allOf:
+        - $ref: '#/components/schemas/Shop'
+        - type: object
+          properties:
+            distanceKm: { type: number, format: double, example: 5.063 }
+
+    Product:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        shopId: { type: string, format: uuid }
+        title: { type: string, example: Milk 1L }
+        imageUrl: { type: string, format: uri }
+        priceCents: { type: integer, example: 5500, description: Paise. 5500 = ₹55.00 }
+        isAvailable: { type: boolean }
+
+    CartItem:
+      type: object
+      properties:
+        productId: { type: string, format: uuid }
+        title: { type: string }
+        imageUrl: { type: string, format: uri }
+        priceCents: { type: integer }
+        isAvailable: { type: boolean }
+        quantity: { type: integer, minimum: 1, maximum: 99 }
+        lineTotalCents: { type: integer }
+    Cart:
+      type: object
+      description: A customer has at most one cart, and it belongs to exactly one shop.
+      properties:
+        shop:
+          type: [object, 'null']
+          properties:
+            id: { type: string, format: uuid }
+            name: { type: string }
+            isOpen: { type: boolean }
+        items: { type: array, items: { $ref: '#/components/schemas/CartItem' } }
+        totalCents: { type: integer }
+
+    OrderItem:
+      type: object
+      description: Title and price are copied in at checkout and never change afterwards.
+      properties:
+        productId: { type: string, format: uuid }
+        title: { type: string }
+        priceCents: { type: integer }
+        quantity: { type: integer }
+    Order:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        status: { type: string, enum: [PLACED, CANCELLED] }
+        totalCents: { type: integer }
+        createdAt: { type: string, format: date-time }
+        shop:
+          type: object
+          properties:
+            id: { type: string, format: uuid }
+            name: { type: string }
+        items: { type: array, items: { $ref: '#/components/schemas/OrderItem' } }
+
+    AdminVendor:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        email: { type: string, format: email }
+        status: { type: string, enum: [PENDING, APPROVED, REJECTED, DISABLED] }
+        createdAt: { type: string, format: date-time }
+        shop:
+          oneOf:
+            - $ref: '#/components/schemas/Shop'
+            - type: 'null'
+
+  responses:
+    Unauthorized:
+      description: Missing or invalid bearer token
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Forbidden:
+      description: Wrong role, or the account is not active
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    NotFound:
+      description: Not found, or not yours
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    ValidationFailed:
+      description: Input failed validation
+      content: { application/json: { schema: { $ref: '#/components/schemas/ValidationError' } } }
+
+paths:
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Register a customer or vendor
+      description: |
+        `ADMIN` is deliberately not an accepted role — admins are seeded, never
+        self-registered. Vendors are created `PENDING` and need admin approval;
+        customers are `APPROVED` immediately. Status is derived server-side from
+        the role and is never read from the request.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, password, role]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 100 }
+                email: { type: string, format: email, description: Trimmed and lowercased before storage }
+                password: { type: string, minLength: 8, maxLength: 72 }
+                role: { type: string, enum: [CUSTOMER, VENDOR] }
+      responses:
+        '201':
+          description: Created
+          content: { application/json: { schema: { $ref: '#/components/schemas/AuthResponse' } } }
+        '400': { $ref: '#/components/responses/ValidationFailed' }
+        '409':
+          description: Email already registered
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Log in
+      description: |
+        An unknown email and a wrong password return an identical `401`, so the
+        endpoint cannot be used to discover which emails are registered.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        '200':
+          description: OK
+          content: { application/json: { schema: { $ref: '#/components/schemas/AuthResponse' } } }
+        '401':
+          description: Invalid email or password
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '403':
+          description: Account is disabled or rejected
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Current user
+      responses:
+        '200':
+          description: OK
+          content: { application/json: { schema: { $ref: '#/components/schemas/User' } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /shops/nearby:
+    get:
+      tags: [Customer — discovery]
+      summary: Shops near a location, closest first
+      description: |
+        Public. A bounding box narrows candidates using the
+        `(latitude, longitude)` index, then the haversine great-circle distance
+        filters and sorts precisely. Only shops of `APPROVED` vendors appear.
+      security: []
+      parameters:
+        - { name: lat, in: query, required: true, schema: { type: number, minimum: -90, maximum: 90 }, example: 12.9716 }
+        - { name: lng, in: query, required: true, schema: { type: number, minimum: -180, maximum: 180 }, example: 77.5946 }
+        - { name: radiusKm, in: query, schema: { type: number, default: 5, maximum: 50 } }
+        - { name: limit, in: query, schema: { type: integer, default: 20, maximum: 100 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/NearbyShop' } }
+        '400': { $ref: '#/components/responses/ValidationFailed' }
+
+  /shops/{id}:
+    get:
+      tags: [Customer — discovery]
+      summary: A shop and its catalogue
+      description: |
+        Public. Unavailable products are returned with `isAvailable: false` so
+        the UI can grey them out; soft-deleted products are omitted entirely.
+      security: []
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  shop: { $ref: '#/components/schemas/Shop' }
+                  products: { type: array, items: { $ref: '#/components/schemas/Product' } }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /cart:
+    get:
+      tags: [Customer — cart]
+      summary: Current cart
+      description: An absent cart is a `200` with an empty shape, not a `404`.
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Cart' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    delete:
+      tags: [Customer — cart]
+      summary: Empty the cart
+      responses:
+        '204': { description: Cleared }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /cart/items:
+    post:
+      tags: [Customer — cart]
+      summary: Add a product, or top up its quantity
+      description: |
+        A cart belongs to one shop. Adding a product from a different shop
+        returns `409` rather than silently replacing the cart — `DELETE /cart`
+        is the explicit way to start over.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [productId]
+              properties:
+                productId: { type: string, format: uuid }
+                quantity: { type: integer, minimum: 1, maximum: 99, default: 1 }
+      responses:
+        '201': { description: Updated cart, content: { application/json: { schema: { $ref: '#/components/schemas/Cart' } } } }
+        '400': { description: 'Validation failed, or over the 99-unit cap', content: { application/json: { schema: { $ref: '#/components/schemas/ValidationError' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: 'Product unavailable, deleted, or its vendor is not approved' }
+        '409': { description: Cart already holds items from another shop }
+
+  /cart/items/{productId}:
+    patch:
+      tags: [Customer — cart]
+      summary: Set the quantity of a cart item
+      parameters: [{ name: productId, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [quantity]
+              properties:
+                quantity: { type: integer, minimum: 1, maximum: 99 }
+      responses:
+        '200': { description: Updated cart, content: { application/json: { schema: { $ref: '#/components/schemas/Cart' } } } }
+        '400': { $ref: '#/components/responses/ValidationFailed' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Customer — cart]
+      summary: Remove a cart item
+      description: Removing the last item deletes the cart, releasing the one-shop lock.
+      parameters: [{ name: productId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: Updated cart, content: { application/json: { schema: { $ref: '#/components/schemas/Cart' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /orders:
+    post:
+      tags: [Customer — orders]
+      summary: Place an order from the cart
+      description: |
+        **Takes no request body.** Line items, prices and the total are read
+        from the database, so there is nothing for a client to tamper with.
+
+        Runs in one transaction: verify the vendor is approved and the shop
+        open, re-read availability, compute the total, create the order with
+        price snapshots, delete the cart. Either the order exists and the cart
+        is gone, or neither happened.
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } } }
+        '400': { description: Cart is empty }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 'Shop closed, vendor not approved, or an item is no longer available' }
+    get:
+      tags: [Customer — orders]
+      summary: Own orders, newest first
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Order' } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /orders/{id}:
+    get:
+      tags: [Customer — orders]
+      summary: One of your own orders
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /vendor/shop:
+    get:
+      tags: [Vendor]
+      summary: Own shop
+      description: |
+        Every query here is keyed on the authenticated vendor's id — there is no
+        shop id in the route, so one vendor structurally cannot reach another's.
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Shop' } } } }
+        '403': { description: 'Not a vendor, or still awaiting approval' }
+        '404': { description: No shop created yet }
+    post:
+      tags: [Vendor]
+      summary: Create the shop
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, address, latitude, longitude]
+              properties:
+                name: { type: string, maxLength: 120 }
+                address: { type: string, maxLength: 255 }
+                latitude: { type: number, minimum: -90, maximum: 90 }
+                longitude: { type: number, minimum: -180, maximum: 180 }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Shop' } } } }
+        '400': { $ref: '#/components/responses/ValidationFailed' }
+        '409': { description: This vendor already has a shop }
+    patch:
+      tags: [Vendor]
+      summary: Update the shop
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                name: { type: string }
+                address: { type: string }
+                latitude: { type: number }
+                longitude: { type: number }
+                isOpen: { type: boolean }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Shop' } } } }
+        '400': { $ref: '#/components/responses/ValidationFailed' }
+        '404': { description: No shop created yet }
+
+  /vendor/products:
+    get:
+      tags: [Vendor]
+      summary: Own products
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Product' } } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: No shop created yet }
+    post:
+      tags: [Vendor]
+      summary: Add a product
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title, imageUrl, priceCents]
+              properties:
+                title: { type: string, maxLength: 120 }
+                imageUrl: { type: string, format: uri }
+                priceCents: { type: integer, minimum: 1, maximum: 10000000 }
+                isAvailable: { type: boolean, default: true }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Product' } } } }
+        '400': { $ref: '#/components/responses/ValidationFailed' }
+
+  /vendor/products/{id}:
+    patch:
+      tags: [Vendor]
+      summary: Edit a product
+      description: Another vendor's product returns `404`, not `403`.
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                title: { type: string }
+                imageUrl: { type: string, format: uri }
+                priceCents: { type: integer, minimum: 1 }
+                isAvailable: { type: boolean }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Product' } } } }
+        '400': { $ref: '#/components/responses/ValidationFailed' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Vendor]
+      summary: Delete a product (soft)
+      description: |
+        Sets `deletedAt` and removes the product from any open cart, in one
+        transaction. The row survives because order history references it —
+        `order_items.productId` is `ON DELETE RESTRICT`.
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '204': { description: Deleted }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/vendors:
+    get:
+      tags: [Admin]
+      summary: List vendors
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [PENDING, APPROVED, REJECTED, DISABLED] } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/AdminVendor' } } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /admin/vendors/{id}/status:
+    patch:
+      tags: [Admin]
+      summary: Approve, reject, disable or re-enable a vendor
+      description: |
+        The lookup is filtered by `role: VENDOR`, so this endpoint cannot be
+        aimed at a customer or another admin — those return `404`.
+        `PENDING` is not an accepted value: a decision can be changed, not un-made.
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [APPROVED, REJECTED, DISABLED] }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/AdminVendor' } } } }
+        '400': { $ref: '#/components/responses/ValidationFailed' }
+        '404': { description: No vendor with that id }
+
+  /admin/orders:
+    get:
+      tags: [Admin]
+      summary: Every order on the platform
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, default: 50, maximum: 200 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total: { type: integer }
+                  limit: { type: integer }
+                  offset: { type: integer }
+                  orders:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: '#/components/schemas/Order'
+                        - type: object
+                          properties:
+                            customer:
+                              type: object
+                              properties:
+                                id: { type: string, format: uuid }
+                                name: { type: string }
+                                email: { type: string, format: email }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+security:
+  - bearerAuth: []
